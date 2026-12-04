@@ -11,6 +11,7 @@ An agent skill that crawls a site you own and returns deterministic, evidence-ba
 - Cross-checks duplicate titles and descriptions, broken internal links, sitemap coverage, and invalid JSON-LD.
 - Emits findings with stable IDs and explicit `complete`/`inconclusive` coverage checks, so an unassessable area is never reported as a pass.
 - Obeys robots.txt, stays on one origin, ignores assets and external links, and bounds every request by timeout, byte cap, page limit, depth, and delay.
+- Refuses private, loopback, link-local, and cloud-metadata addresses by default, including on every redirect hop. The connection uses only the addresses that were validated. `--allow-private-hosts` opts out for a local or staging site you own.
 
 ## What it does not do
 
@@ -53,6 +54,7 @@ node scripts/seo-crawl.mjs --url https://example.com --format markdown
 | `--timeout <ms>` | 10000 | Per-request timeout |
 | `--delay <ms>` | 250 | Delay between requests |
 | `--fail-on none\|error\|warning` | none | Exit 1 when findings at that severity exist |
+| `--allow-private-hosts` | off | Allow a host that resolves to a private or loopback address, for a local or staging site you own |
 
 Exit codes: `0` report produced, `1` `--fail-on` matched or the output file could not be written, `2` usage error.
 
