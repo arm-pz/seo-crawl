@@ -88,6 +88,12 @@ export function isBlockedAddress(address) {
   if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b && b.slice(4, 12).every((x) => x === 0)) {
     return isBlockedV4(embeddedV4(12)); // 64:ff9b::/96 NAT64
   }
+  // 64:ff9b:1::/48 is the local-use NAT64 prefix (RFC 8215). IPv4 sits in bytes 6–7 and
+  // 9–10, around the u octet at byte 8 (RFC 6052). A non-zero u is not a valid embedding.
+  if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b && b[4] === 0x00 && b[5] === 0x01) {
+    if (b[8] !== 0) return true;
+    return isBlockedV4([b[6], b[7], b[9], b[10]].join("."));
+  }
   if (b[0] === 0x20 && b[1] === 0x02) return isBlockedV4(embeddedV4(2)); // 6to4
   if (b[0] === 0xfe && (b[1] & 0xc0) === 0x80) return true; // fe80::/10 link-local
   if ((b[0] & 0xfe) === 0xfc) return true; // fc00::/7 unique local, includes fd00:ec2::254
