@@ -1,6 +1,7 @@
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import zlib from "node:zlib";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { Readable } from "node:stream";
 
@@ -95,7 +96,13 @@ export function isBlockedAddress(address) {
     return isBlockedV4([b[6], b[7], b[9], b[10]].join("."));
   }
   if (b[0] === 0x20 && b[1] === 0x02) return isBlockedV4(embeddedV4(2)); // 6to4
+  // IPv4-translated SIIT addresses (::ffff:0:0:0/96) embed an IPv4 the same way mapped
+  // addresses do, but with the ffff marker one group earlier.
+  if (b.slice(0, 8).every((byte) => byte === 0) && b[8] === 0xff && b[9] === 0xff && b[10] === 0 && b[11] === 0) {
+    return isBlockedV4(embeddedV4(12));
+  }
   if (b[0] === 0xfe && (b[1] & 0xc0) === 0x80) return true; // fe80::/10 link-local
+  if (b[0] === 0xfe && (b[1] & 0xc0) === 0xc0) return true; // fec0::/10 site-local
   if ((b[0] & 0xfe) === 0xfc) return true; // fc00::/7 unique local, includes fd00:ec2::254
   if (b[0] === 0xff) return true; // multicast
   if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x0d && b[3] === 0xb8) return true; // documentation
@@ -208,29 +215,79 @@ export function createPinnedFetch({ allowPrivateHosts = false, lookupImpl = dnsL
         target,
         { method: init.method ?? "GET", headers: init.headers ?? {}, lookup: pinnedLookup, signal },
         (response) => {
-          const headers = new Headers();
-          for (let index = 0; index < response.rawHeaders.length; index += 2) {
-            try {
-              headers.append(response.rawHeaders[index], response.rawHeaders[index + 1]);
-            } catch {
-              // skip header values the Headers class rejects
+          try {
+            const headers = new Headers();
+            for (let index = 0; index < response.rawHeaders.length; index += 2) {
+              try {
+                headers.append(response.rawHeaders[index], response.rawHeaders[index + 1]);
+              } catch {
+                // skip header values the Headers class rejects
+              }
             }
+            const status = response.statusCode ?? 0;
+            const bodyless = [101, 204, 205, 304].includes(status) || init.method === "HEAD";
+            let body = null;
+            if (bodyless) {
+              response.resume();
+            } else {
+              const opened = openBody(response);
+              if (opened.stripEncoding) {
+                headers.delete("content-encoding");
+                headers.delete("content-length");
+              }
+              body = Readable.toWeb(opened.stream);
+            }
+            resolve(asResponse({ status, statusText: response.statusMessage, headers, body }));
+          } catch (error) {
+            response.resume();
+            reject(error);
           }
-          const status = response.statusCode ?? 0;
-          const bodyless = [101, 204, 205, 304].includes(status) || init.method === "HEAD";
-          if (bodyless) response.resume();
-          resolve(
-            new Response(bodyless ? null : Readable.toWeb(response), {
-              status,
-              statusText: response.statusMessage,
-              headers,
-            }),
-          );
         },
       );
       request.on("error", (error) => reject(signal?.aborted ? signal.reason ?? error : error));
       request.end();
     });
+}
+
+// WHATWG Response rejects statuses outside 200–599. Node will deliver any 3-digit code,
+// and a throw inside the socket callback would crash the process and leave the promise pending.
+function asResponse({ status, statusText, headers, body }) {
+  if (status >= 200 && status <= 599) {
+    try {
+      return new Response(body, { status, statusText, headers });
+    } catch {
+      return new Response(body, { status, headers });
+    }
+  }
+  return {
+    status,
+    statusText: statusText ?? "",
+    headers,
+    body,
+    async text() {
+      if (!body) return "";
+      const bytes = await new Response(body).arrayBuffer();
+      return new TextDecoder().decode(bytes);
+    },
+  };
+}
+
+function openBody(response) {
+  const raw = response.headers["content-encoding"];
+  if (raw == null || String(raw).trim() === "") return { stream: response, stripEncoding: false };
+  const coding = String(raw).trim().toLowerCase();
+  if (coding === "identity") return { stream: response, stripEncoding: false };
+  let decoder;
+  if (coding === "gzip" || coding === "x-gzip") decoder = zlib.createGunzip();
+  else if (coding === "deflate") decoder = zlib.createInflate();
+  else if (coding === "br") decoder = zlib.createBrotliDecompress();
+  if (!decoder) return { stream: response, stripEncoding: false };
+  // An error with no listener becomes an uncaught exception. Destroy the socket; the
+  // web stream surfaces the same error to the reader.
+  decoder.on("error", () => response.destroy());
+  response.on("error", () => decoder.destroy());
+  response.pipe(decoder);
+  return { stream: decoder, stripEncoding: true };
 }
 
 function emptyResult(url) {
@@ -313,6 +370,8 @@ export async function fetchResource(url, options = {}) {
     allowPrivateHosts = false,
     lookupImpl = dnsLookup,
   } = options;
+  // A caller-supplied fetchImpl is still pre-checked, but the socket pin applies only to the
+  // default fetch. The CLI does not pass a fetchImpl.
   const fetchImpl = suppliedFetch ?? createPinnedFetch({ allowPrivateHosts, lookupImpl });
   const maxRedirects = Math.min(Math.max(0, requestedRedirects), MAX_REDIRECTS_CAP);
 
@@ -320,8 +379,32 @@ export async function fetchResource(url, options = {}) {
   let current = url;
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    // Re-validate every hop (the first URL and each redirect target) before connecting.
-    const blocked = await checkTarget(current, { allowPrivateHosts, lookupImpl });
+    // The pre-check shares this hop's deadline. A resolver that never answers used to sit
+    // outside AbortSignal.timeout, so --timeout did not cover DNS.
+    const signal = AbortSignal.timeout(timeoutMs);
+    const aborted = new Promise((_, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    aborted.catch(() => {});
+    let blocked;
+    try {
+      blocked = await Promise.race([
+        checkTarget(current, { allowPrivateHosts, lookupImpl }),
+        aborted,
+      ]);
+    } catch (error) {
+      const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+      result.error = {
+        code: timedOut ? "timeout" : "network",
+        message: timedOut ? `request exceeded ${timeoutMs} ms` : String(error?.message ?? error),
+      };
+      result.finalUrl = current;
+      return result;
+    }
     if (blocked) {
       result.finalUrl = current;
       result.error = blocked;
@@ -332,8 +415,8 @@ export async function fetchResource(url, options = {}) {
       response = await fetchImpl(current, {
         method: "GET",
         redirect: "manual",
-        headers: { "user-agent": userAgent, accept: ACCEPT },
-        signal: AbortSignal.timeout(timeoutMs),
+        headers: { "user-agent": userAgent, accept: ACCEPT, "accept-encoding": "gzip, deflate, br" },
+        signal,
       });
     } catch (error) {
       const aborted = error?.name === "TimeoutError" || error?.name === "AbortError";
@@ -386,6 +469,12 @@ export async function fetchResource(url, options = {}) {
     result.contentType = response.headers.get("content-type");
     result.charset = parseCharset(result.contentType);
     result.headers = Object.fromEntries(response.headers);
+    const encoding = response.headers.get("content-encoding");
+    if (encoding && encoding.trim().toLowerCase() !== "identity") {
+      result.error = { code: "unsupported-encoding", message: `unsupported content-encoding: ${encoding}` };
+      await response.body?.cancel().catch(() => {});
+      return result;
+    }
 
     try {
       const { buffer, bytes, truncated } = await readBody(response, maxBytes);

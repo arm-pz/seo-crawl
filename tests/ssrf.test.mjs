@@ -10,14 +10,15 @@ test("blocks private, loopback, link-local, metadata and reserved addresses", ()
   const blocked = [
     "0.0.0.0", "10.1.2.3", "100.64.0.1", "127.0.0.1", "127.255.255.254", "169.254.169.254",
     "172.16.0.1", "172.31.255.255", "192.168.1.1", "198.18.0.1", "224.0.0.1", "255.255.255.255",
-    "::", "::1", "fe80::1", "fc00::1", "fd00:ec2::254", "ff02::1", "::ffff:127.0.0.1",
-    "::ffff:169.254.169.254", "64:ff9b::7f00:1", "64:ff9b:1:a9fe:a9:fe00::", "64:ff9b:1::a9fe:a9fe",
+    "::", "::1", "fe80::1", "fec0::1", "fc00::1", "fd00:ec2::254", "ff02::1", "::ffff:127.0.0.1",
+    "::ffff:169.254.169.254", "::ffff:0:127.0.0.1", "::ffff:0:169.254.169.254",
+    "64:ff9b::7f00:1", "64:ff9b:1:a9fe:a9:fe00::", "64:ff9b:1::a9fe:a9fe",
     "2002:7f00:1::1", "2001:db8::1", "not-an-ip",
   ];
   for (const address of blocked) assert.equal(isBlockedAddress(address), true, address);
   const allowed = [
     "93.184.216.34", "8.8.8.8", "172.32.0.1", "1.1.1.1", "2606:4700:4700::1111",
-    "::ffff:8.8.8.8", "64:ff9b::808:808", "64:ff9b:1:808:8:800::",
+    "::ffff:8.8.8.8", "::ffff:0:8.8.8.8", "64:ff9b::808:808", "64:ff9b:1:808:8:800::",
   ];
   for (const address of allowed) assert.equal(isBlockedAddress(address), false, address);
 });
@@ -84,6 +85,8 @@ test("crawlSite refuses a loopback start URL unless allowPrivateHosts is set", a
 });
 
 import http from "node:http";
+import net from "node:net";
+import zlib from "node:zlib";
 import { createPinnedFetch } from "../scripts/lib/fetch.mjs";
 
 async function localServer(handler) {
@@ -167,4 +170,133 @@ test("DNS rebinding: a host that is public at pre-check but private at connect t
   } finally {
     await server.close();
   }
+});
+
+test("an HTTP status outside 200-599 is recorded instead of crashing", async () => {
+  const server = net.createServer((socket) => {
+    socket.once("data", () => {
+      socket.end("HTTP/1.1 999 Weird\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const result = await fetchResource(`http://127.0.0.1:${server.address().port}/`, {
+      userAgent: "t",
+      timeoutMs: 2_000,
+      allowPrivateHosts: true,
+    });
+    assert.equal(result.error, null);
+    assert.equal(result.status, 999);
+    assert.equal(result.body, "hello");
+  } finally {
+    server.close();
+  }
+});
+
+test("gzip, deflate and brotli bodies are decoded, and decompression stays inside maxBytes", async () => {
+  const html = "<title>Hi</title>";
+  const codings = [
+    ["gzip", (body) => zlib.gzipSync(body)],
+    ["deflate", (body) => zlib.deflateSync(body)],
+    ["br", (body) => zlib.brotliCompressSync(body)],
+  ];
+  for (const [encoding, encode] of codings) {
+    const payload = encode(Buffer.from(html));
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "content-encoding": encoding,
+        "content-length": String(payload.length),
+      });
+      res.end(payload);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const result = await fetchResource(`http://127.0.0.1:${server.address().port}/`, {
+        userAgent: "t",
+        timeoutMs: 2_000,
+        allowPrivateHosts: true,
+      });
+      assert.equal(result.error, null, encoding);
+      assert.equal(result.body, html, encoding);
+      assert.equal(result.headers["content-encoding"], undefined, encoding);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  const bomb = zlib.gzipSync(Buffer.alloc(1_000_000, 65));
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/plain", "content-encoding": "gzip" });
+    res.end(bomb);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const result = await fetchResource(`http://127.0.0.1:${server.address().port}/`, {
+      userAgent: "t",
+      timeoutMs: 2_000,
+      maxBytes: 100,
+      allowPrivateHosts: true,
+    });
+    assert.equal(result.truncated, true);
+    assert.equal(result.bytes, 100);
+    assert.equal(result.body, "A".repeat(100));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("an unsupported content-encoding is reported instead of being parsed as text", async () => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/plain", "content-encoding": "zstd" });
+    res.end("not-text");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const result = await fetchResource(`http://127.0.0.1:${server.address().port}/`, {
+      userAgent: "t",
+      timeoutMs: 2_000,
+      allowPrivateHosts: true,
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.body, null);
+    assert.equal(result.error.code, "unsupported-encoding");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("a corrupt gzip body is a network error, not a process crash", async () => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/html", "content-encoding": "gzip", "content-length": "8" });
+    res.end("not-gzip");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const result = await fetchResource(`http://127.0.0.1:${server.address().port}/`, {
+      userAgent: "t",
+      timeoutMs: 2_000,
+      allowPrivateHosts: true,
+    });
+    assert.equal(result.error.code, "network");
+    assert.equal(result.body, null);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("a hung DNS lookup is bounded by the request timeout", async () => {
+  const started = Date.now();
+  let timer;
+  const result = await fetchResource("http://hung.example/", {
+    userAgent: "t",
+    timeoutMs: 200,
+    lookupImpl: () =>
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve([{ address: "1.1.1.1", family: 4 }]), 60_000);
+      }),
+  });
+  clearTimeout(timer);
+  assert.equal(result.error.code, "timeout");
+  assert.ok(Date.now() - started < 1_500);
 });
