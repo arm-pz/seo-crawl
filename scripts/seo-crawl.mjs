@@ -18,6 +18,9 @@ Options:
   --delay <ms>             Delay between requests (default: 250)
   --fail-on <none|error|warning>
                            Exit 1 when findings at that severity exist (default: none)
+  --allow-private-hosts    Allow hosts that resolve to private, loopback or link-local
+                           addresses (default: refused, including on every redirect hop).
+                           Use only for a local or staging site you own.
   --help                   Show this help
   --version                Show the version
 `;
@@ -43,6 +46,7 @@ function parseArgs(argv) {
     maxDepth: 3,
     timeoutMs: 10_000,
     delayMs: 250,
+    allowPrivateHosts: false,
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -79,6 +83,9 @@ function parseArgs(argv) {
       case "--delay":
         options.delayMs = integer(take(), "--delay", 0);
         break;
+      case "--allow-private-hosts":
+        options.allowPrivateHosts = true;
+        break;
       case "--help":
         process.stdout.write(USAGE);
         process.exit(0);
@@ -112,6 +119,7 @@ try {
     maxDepth: options.maxDepth,
     timeoutMs: options.timeoutMs,
     delayMs: options.delayMs,
+    allowPrivateHosts: options.allowPrivateHosts,
   });
 } catch (error) {
   fail(error.message);
