@@ -28,6 +28,8 @@ An agent skill that crawls a site you own and returns deterministic, evidence-ba
 npx skills add arm-pz/seo-crawl --skill seo-crawl
 ```
 
+Also on ClawHub: https://clawhub.ai/arm-pz/skills/seo-crawl
+
 Or copy the folder into your user skills directory:
 
 ```bash
