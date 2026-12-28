@@ -67,7 +67,7 @@ test("crawls start and sitemap URLs, respects robots, and reports clean evidence
   origin = server.origin;
 
   try {
-    const report = await crawlSite({ url: `${origin}/`, delayMs: 0 });
+    const report = await crawlSite({ url: `${origin}/`, delayMs: 0, allowPrivateHosts: true });
 
     assert.deepEqual(pathsOf(report), ["/", "/about"]);
     assert.equal(report.summary.pagesFetched, 2);
@@ -116,7 +116,7 @@ test("stops at maxPages and reports truncated coverage", async () => {
   origin = server.origin;
 
   try {
-    const report = await crawlSite({ url: `${origin}/`, maxPages: 2, delayMs: 0 });
+    const report = await crawlSite({ url: `${origin}/`, maxPages: 2, delayMs: 0, allowPrivateHosts: true });
 
     assert.equal(report.summary.pagesFetched, 2);
     assert.equal(report.truncated, true);
@@ -158,7 +158,7 @@ test("reports depth-limited coverage when links are left unexplored", async () =
   origin = server.origin;
 
   try {
-    const report = await crawlSite({ url: `${origin}/`, maxDepth: 0, delayMs: 0 });
+    const report = await crawlSite({ url: `${origin}/`, maxDepth: 0, delayMs: 0, allowPrivateHosts: true });
 
     assert.deepEqual(pathsOf(report), ["/"]);
     assert.equal(report.truncated, true);
@@ -188,7 +188,7 @@ test("reports broken internal links at the linking page", async () => {
   origin = server.origin;
 
   try {
-    const report = await crawlSite({ url: `${origin}/`, delayMs: 0 });
+    const report = await crawlSite({ url: `${origin}/`, delayMs: 0, allowPrivateHosts: true });
 
     const broken = report.findings.filter((finding) => finding.rule === "broken-internal-link");
     assert.equal(broken.length, 1);
@@ -223,7 +223,7 @@ test("continues after a robots.txt server error but marks robots inconclusive", 
   origin = server.origin;
 
   try {
-    const report = await crawlSite({ url: `${origin}/`, delayMs: 0 });
+    const report = await crawlSite({ url: `${origin}/`, delayMs: 0, allowPrivateHosts: true });
 
     assert.equal(report.robots.available, false);
     assert.equal(check(report, "robots").status, "inconclusive");
@@ -290,7 +290,7 @@ test("follows a sitemapindex and crawls URLs it discovers", async () => {
   origin = server.origin;
 
   try {
-    const report = await crawlSite({ url: `${origin}/`, delayMs: 0 });
+    const report = await crawlSite({ url: `${origin}/`, delayMs: 0, allowPrivateHosts: true });
 
     assert.deepEqual(pathsOf(report), ["/", "/from-a", "/from-b"]);
     assert.equal(report.sitemap.available, true);

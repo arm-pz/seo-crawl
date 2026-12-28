@@ -7,6 +7,8 @@ const BASE = {
   timeoutMs: 5_000,
   maxBytes: 1_024,
   maxRedirects: 3,
+  // Resolve every host to a public address so these tests need no DNS and no network.
+  lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
 };
 
 function html(body = "<html></html>", contentType = "text/html; charset=utf-8") {

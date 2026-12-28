@@ -1,5 +1,5 @@
 import { evaluate } from "./checks.mjs";
-import { fetchResource } from "./fetch.mjs";
+import { checkTarget, fetchResource } from "./fetch.mjs";
 import { extractDocument } from "./parse.mjs";
 import { isAllowed as isUrlAllowed, parseRobots } from "./robots.mjs";
 import { parseSitemap } from "./sitemap.mjs";
@@ -68,7 +68,19 @@ export async function crawlSite(options = {}) {
   const userAgent = options.userAgent ?? USER_AGENT;
   let delayMs = options.delayMs ?? 250;
 
-  const fetchOptions = { userAgent, timeoutMs, maxBytes, fetchImpl: options.fetchImpl };
+  const fetchOptions = {
+    userAgent,
+    timeoutMs,
+    maxBytes,
+    fetchImpl: options.fetchImpl,
+    allowPrivateHosts: options.allowPrivateHosts === true,
+    lookupImpl: options.lookupImpl,
+  };
+  if (fetchOptions.lookupImpl === undefined) delete fetchOptions.lookupImpl;
+  const startTargetError = await checkTarget(startUrl, fetchOptions);
+  if (startTargetError && startTargetError.code !== "network") {
+    throw new Error(startTargetError.message);
+  }
   let requestsMade = 0;
   const throttle = async () => {
     if (requestsMade > 0 && delayMs > 0) await sleep(delayMs);

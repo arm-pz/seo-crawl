@@ -12,8 +12,11 @@ const exec = promisify(execFile);
 const CLI = fileURLToPath(new URL("../scripts/seo-crawl.mjs", import.meta.url));
 
 async function runCli(args) {
+  // The fixture server listens on 127.0.0.1, which the crawler refuses unless told otherwise.
+  const local = args.some((arg) => String(arg).startsWith("http://127.0.0.1"));
+  const finalArgs = local ? [...args, "--allow-private-hosts"] : args;
   try {
-    const { stdout, stderr } = await exec(process.execPath, [CLI, ...args], {
+    const { stdout, stderr } = await exec(process.execPath, [CLI, ...finalArgs], {
       windowsHide: true,
     });
     return { code: 0, stdout, stderr };
